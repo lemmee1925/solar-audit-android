@@ -313,25 +313,41 @@ export default function App() {
       const count = (result: string) => allCheckpoints.filter((item) => item.checkpoint.result === result).length;
       const complied = count("C");
       const notComplied = count("NC");
+      const ofiCount = count("OFI");
       const na = count("NA");
-      const answered = complied + notComplied + na + count("OFI");
-      const applicable = complied + notComplied;
+      const answered = complied + notComplied + na + ofiCount;
+      const applicable = complied + notComplied + ofiCount;
       const compliance = applicable ? (complied / applicable) * 100 : 0;
       const severityWeights: Record<string, number> = { critical: 5.0, major: 3.0, minor: 1.0 };
-      const wOk = complied * 1.0;
-      let wNc = 0.0;
+      const ofiCategoryImpacts: Record<string, number> = { safety: 1.0, reliability: 0.75, profitability: 0.55, aesthetic: 0.25 };
+      const ofiSeverityFactors: Record<string, number> = { minor: 0.3, major: 0.6, critical: 1.0 };
+      let earnedPoints = complied * 1.0;
+      let maxPoints = complied * 1.0;
+      let criticalSafetyOfi = false;
       for (const item of allCheckpoints) {
         if (item.checkpoint.result === "NC") {
           const linkedObs = auditObservations.find((o) => o.checkpointId === item.checkpoint.id);
           const sev = String(linkedObs?.severity ?? "").trim().toLowerCase();
-          wNc += severityWeights[sev] ?? severityWeights.major;
+          maxPoints += severityWeights[sev] ?? severityWeights.major;
+        } else if (item.checkpoint.result === "OFI") {
+          const linkedObs = auditObservations.find((o) => o.checkpointId === item.checkpoint.id);
+          const cat = String(item.checkpoint.ofiCategory || linkedObs?.ofiCategory || "reliability").trim().toLowerCase();
+          const sev = String(linkedObs?.severity || "major").trim().toLowerCase();
+          const impact = ofiCategoryImpacts[cat] ?? 0.75;
+          const sevFactor = ofiSeverityFactors[sev] ?? 0.6;
+          const credit = Math.max(0, 1.0 - impact * sevFactor);
+          earnedPoints += credit;
+          maxPoints += 1.0;
+          if (cat === "safety" && sev === "critical") criticalSafetyOfi = true;
         }
       }
-      const denom = wOk + wNc;
-      const auditScore = denom > 0 ? Math.round((wOk * 100.0 / denom) * 10) / 10 : 0;
+      const auditScore = maxPoints > 0 ? Math.round((earnedPoints * 100.0 / maxPoints) * 10) / 10 : 0;
       const openCount = auditObservations.filter((o) => o.status !== "closed").length;
       const closedCount = auditObservations.length - openCount;
-      const rating = !applicable ? "Not Rated" : auditScore >= 90 ? "Excellent" : auditScore >= 75 ? "Good" : auditScore >= 60 ? "Needs Improvement" : "Poor";
+      let rating = !applicable ? "Not Rated" : auditScore >= 90 ? "Excellent" : auditScore >= 75 ? "Good" : auditScore >= 60 ? "Needs Improvement" : "Poor";
+      if (criticalSafetyOfi && (rating === "Excellent" || rating === "Good")) {
+        rating = "Needs Improvement";
+      }
 
       const drawPageFrame = () => {
         pdf.setDrawColor(...GRID);
@@ -352,11 +368,15 @@ export default function App() {
       drawPageFrame();
       const newPage = () => { pdf.addPage(); pageNo++; drawPageFrame(); y = 19; };
       const ensure = (height: number) => { if (y + height > H - 16) newPage(); };
+      const normalizePdfText = (value: string) =>
+        (value || "").replace(/[₀-₉\u00a0]/g, (ch) =>
+          ch === "\u00a0" ? " " : String("₀₁₂₃₄₅₆₇₈₉".indexOf(ch)),
+        );
       const text = (value: string, x: number, yy: number, maxWidth: number, size = 8, bold = false, color: [number, number, number] = TEXT) => {
         pdf.setFont("helvetica", bold ? "bold" : "normal");
         pdf.setFontSize(size);
         pdf.setTextColor(...color);
-        const lines = pdf.splitTextToSize(value || "—", maxWidth);
+        const lines = pdf.splitTextToSize(normalizePdfText(value) || "—", maxWidth);
         pdf.text(lines, x, yy);
         return lines.length * (size * 0.43) + 1.5;
       };
@@ -397,14 +417,16 @@ export default function App() {
           y += headerH;
         };
         drawHeader();
+        const rowTargets: Array<{ pageNumber: number; top: number }> = [];
         rows.forEach((row, rowIndex) => {
-          const wrapped = row.cells.map((val, colIdx) => pdf.splitTextToSize(val || "—", Math.max(4, widths[colIdx] - padX * 2)));
+          const wrapped = row.cells.map((val, colIdx) => pdf.splitTextToSize(normalizePdfText(val) || "—", Math.max(4, widths[colIdx] - padX * 2)));
           const maxLines = Math.max(1, ...wrapped.map((lines) => lines.length));
           const rowH = Math.max(7, maxLines * lineStep + padTop + padBottom - 1.5);
           if (y + rowH > H - 16) {
             newPage();
             drawHeader();
           }
+          rowTargets.push({ pageNumber: pageNo, top: Math.max(10, y - 4) });
           let cx = M;
           wrapped.forEach((lines, colIdx) => {
             if (rowIndex % 2 === 0) {
@@ -423,6 +445,7 @@ export default function App() {
           });
           y += rowH;
         });
+        return rowTargets;
       };
       const tableRow = (label: string, value: string, index: number, labelWidth = 48) => {
         const valLines = pdf.splitTextToSize(value || "N/A", CW - labelWidth - 5);
@@ -446,6 +469,8 @@ export default function App() {
         src: string;
         kind: string;
         caption: string;
+        srNo?: number;
+        target?: { pageNumber: number; top: number };
         remark?: string;
         latitude?: number | null;
         longitude?: number | null;
@@ -502,7 +527,28 @@ export default function App() {
             }
             let ty = rowTop + 2.5 + maxImgH + 4.2;
             pdf.setFont("helvetica", "bold"); pdf.setFontSize(7.2); pdf.setTextColor(...NAVY);
-            pdf.text(item.kind, cardX + 2, ty);
+            if (typeof item.srNo === "number") {
+              const prefix = `${item.kind} · `;
+              const linkLabel = `Sr. No. ${item.srNo}`;
+              pdf.text(prefix, cardX + 2, ty);
+              const prefixW = pdf.getTextWidth(prefix);
+              const linkX = cardX + 2 + prefixW;
+              if (item.target) {
+                pdf.setTextColor(29, 78, 216);
+                pdf.textWithLink(linkLabel, linkX, ty, {
+                  pageNumber: item.target.pageNumber,
+                  magFactor: "XYZ",
+                  top: item.target.top,
+                });
+                const srW = pdf.getTextWidth(linkLabel);
+                pdf.setDrawColor(29, 78, 216);
+                pdf.line(linkX, ty + 0.6, linkX + srW, ty + 0.6);
+              } else {
+                pdf.text(linkLabel, linkX, ty);
+              }
+            } else {
+              pdf.text(item.kind, cardX + 2, ty);
+            }
             ty += 3.8;
             pdf.setFont("helvetica", "normal"); pdf.setFontSize(6.5); pdf.setTextColor(...TEXT);
             pdf.text(m.capLines, cardX + 2, ty);
@@ -589,8 +635,9 @@ export default function App() {
         execution.map((equipment) => {
           const c = equipment.checkpoints.filter((p) => p.result === "C").length;
           const nc = equipment.checkpoints.filter((p) => p.result === "NC").length;
+          const o = equipment.checkpoints.filter((p) => p.result === "OFI").length;
           const n = equipment.checkpoints.filter((p) => p.result === "NA").length;
-          const pct = c + nc ? (c / (c + nc)) * 100 : 0;
+          const pct = c + nc + o ? (c / (c + nc + o)) * 100 : 0;
           return {
             cells: [equipment.equipmentType || equipment.name, String(c), String(nc), String(n), `${pct.toFixed(1)}%`],
             boldCols: [0],
@@ -615,18 +662,31 @@ export default function App() {
           const equipment = items[ei];
           const c = equipment.checkpoints.filter((p) => p.result === "C").length;
           const nc = equipment.checkpoints.filter((p) => p.result === "NC").length;
-          const pct = c + nc ? (c / (c + nc)) * 100 : 0;
+          const o = equipment.checkpoints.filter((p) => p.result === "OFI").length;
+          const pct = c + nc + o ? (c / (c + nc + o)) * 100 : 0;
           headerBand(`${String(ei + 1).padStart(2, "0")}  ${equipment.name} | ${equipment.equipmentType}`, `${pct.toFixed(0)}%`);
-          const widths = [9, CW - 9 - 34 - 46, 34, 46];
+          const widths = [11, CW - 11 - 34 - 46, 34, 46];
+          let rowTargets: Array<{ pageNumber: number; top: number }> = [];
           if (!equipment.checkpoints.length) {
             text("No checkpoints saved.", M + 2, y + 3, CW - 4, 8);
             y += 7;
           } else {
-            drawTable(
+            rowTargets = drawTable(
               ["#", "Inspection Point", "Result", "Remarks"],
               widths,
               equipment.checkpoints.map((cp, ci) => {
-                const resultColor: [number, number, number] = cp.result === "C" ? [83, 132, 65] : cp.result === "NC" ? [201, 77, 77] : [110, 118, 126];
+                const ofiSevColor = (): [number, number, number] => {
+                  const linked = auditObservations.find((o) => o.checkpointId === cp.id);
+                  const sev = String(linked?.severity ?? "").toLowerCase();
+                  if (sev === "critical") return [214, 69, 69];
+                  if (sev === "minor") return [37, 99, 235];
+                  return [217, 154, 34];
+                };
+                const resultColor: [number, number, number] =
+                  cp.result === "C" ? [83, 132, 65] :
+                  cp.result === "NC" ? [201, 77, 77] :
+                  cp.result === "OFI" ? ofiSevColor() :
+                  [110, 118, 126];
                 return {
                   cells: [String(ci + 1), cp.checkpointText || "Checkpoint", cp.result === "OFI" && cp.ofiCategory ? `OFI (${cp.ofiCategory})` : statusLabel(cp.result), cp.remarks || "—"],
                   boldCols: [2],
@@ -636,10 +696,12 @@ export default function App() {
               7,
             );
           }
-          const photos: PdfPhotoEntry[] = equipment.checkpoints.flatMap((cp) => (cp.photos ?? []).map((p) => ({
+          const photos: PdfPhotoEntry[] = equipment.checkpoints.flatMap((cp, ci) => (cp.photos ?? []).map((p) => ({
             src: p.src,
             kind: "Inspection Evidence",
-            caption: cp.checkpointText || "Inspection point",
+            caption: normalizePdfText(cp.checkpointText || "Inspection point"),
+            srNo: ci + 1,
+            target: rowTargets[ci],
             remark: p.remark,
             latitude: p.latitude,
             longitude: p.longitude,
@@ -680,25 +742,26 @@ export default function App() {
       }
 
       section(`${secNum()}  Observations & Closure Tracking`, "Findings, severity, responsible person, target date and current closure status.");
-      const obsWidths = [8, 38, 46, 22, 24, 22, CW - 160];
+      const obsWidths = [10, 14, 34, 42, 18, 22, 20, CW - 160];
       if (!auditObservations.length) {
         text("No observations recorded for this audit.", M, y + 3, CW, 8);
         y += 7;
       } else {
         drawTable(
-          ["#", "Equipment / Checkpoint", "Observation & Remarks", "Severity", "Responsible", "Target Date", "Status"],
+          ["#", "Type", "Equipment / Checkpoint", "Observation & Remarks", "Severity", "Responsible", "Target Date", "Status"],
           obsWidths,
           auditObservations.map((o, i) => ({
             cells: [
               String(i + 1),
-              `${o.title || "Finding"}${o.findingType === "OFI" && o.ofiCategory ? ` [OFI · ${o.ofiCategory}]` : ""}\n${o.checkpointText || ""}`,
+              o.findingType === "OFI" && o.ofiCategory ? `OFI (${o.ofiCategory})` : (o.findingType || "NC"),
+              `${o.title || "Finding"}\n${o.checkpointText || ""}`,
               `${o.description || "(no observation text)"}${o.actionText ? `\nAction taken: ${o.actionText}` : ""}`,
               o.severity || "Not set",
               o.responsiblePerson || "N/A",
               o.targetDate || "N/A",
               (o.status || "Open").replaceAll("_", " "),
             ],
-            boldCols: [1],
+            boldCols: [2],
           })),
           6.5,
         );
@@ -727,7 +790,7 @@ export default function App() {
         }
       }
 
-      section("07  Audit Sign-Off", "Final acknowledgement of the audit and its findings.");
+      section(`${secNum()}  Audit Sign-Off`, "Final acknowledgement of the audit and its findings.");
       ensure(28);
       const half = CW / 2;
       pdf.setFillColor(...PALE); pdf.setDrawColor(...GRID); pdf.rect(M, y - 4, half, 8, "FD"); pdf.rect(M + half, y - 4, half, 8, "FD");
@@ -762,7 +825,8 @@ export default function App() {
 
   const hasWorkspace = Boolean(workspace);
   const assignedUser = workspace?.assignedUser;
-  const isAdminUser = !assignedUser || ["site_admin", "admin"].includes(String(assignedUser.role ?? "").toLowerCase());
+  const effectiveUserRole = String(assignedUser?.role ?? serverBootstrap?.user?.role ?? "").toLowerCase();
+  const isAdminUser = (!assignedUser && !serverBootstrap?.user) || ["site_admin", "admin"].includes(effectiveUserRole);
   const allowedServerPlantIds = useMemo(
     () => new Set((assignedUser?.assignedServerPlantIds ?? []).map((id) => String(id))),
     [assignedUser],
@@ -825,6 +889,10 @@ export default function App() {
 
   async function addPlant(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!isAdminUser) {
+      setMessage("Only site administrators can add plants.");
+      return;
+    }
     if (!workspace || !plantName.trim()) return;
     const id = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const equipment: PlantEquipment[] = [];
@@ -954,8 +1022,7 @@ export default function App() {
     ["scb_count", "SCB count", true], ["mms_type", "MMS type", false], ["mms_count", "MMS count", true],
     ["transformer_type", "Transformer type", false], ["transformer_count", "Transformer count", true],
     ["lt_panel_type", "LT panel type", false], ["lt_panel_count", "LT panel count", true], ["ht_panel_type", "HT panel type", false], ["ht_panel_count", "HT panel count", true],
-    ["acdb_count", "ACDB count", true], ["ups_db_battery_count", "UPS/DB battery count", true], ["lightning_protection_count", "Lightning protection count", true],
-    ["clamps_connectors_count", "Clamps/connectors count", true], ["dc_earthing", "DC earthing", false], ["ac_earthing", "AC earthing", false],
+    ["acdb_count", "ACDB count", true], ["ups_type", "UPS type", false], ["ups_db_battery_count", "UPS battery count", true],
   ];
 
   async function editPlantSpecifications(plant: Plant) {
@@ -1006,6 +1073,10 @@ export default function App() {
   }
 
   function deletePlant(id: string) {
+    if (!isAdminUser) {
+      setMessage("Only site administrators can delete plants.");
+      return;
+    }
     if (!workspace) return;
     const plant = workspace.plants.find((item) => item.id === id);
     if (!plant) return;
@@ -2184,8 +2255,8 @@ export default function App() {
             <section className="content-card current-site-card"><div className="card-heading"><div><span className="card-kicker">WORKSPACE</span><h3>Current site</h3><p>Active inspection location.</p></div><div className="metric-icon"><Icon name="site" /></div></div><div className="current-site-name"><span className="site-pin"><Icon name="site" /></span><div><b>{current.siteName}</b><small>{current.siteLocation || "Location not specified"}</small></div></div><div className="summary-divider" /><div className="summary-line"><span>Organization</span><b>{current.organizationName}</b></div><div className="summary-line"><span>Registered plants</span><b>{plantsCount}</b></div><button className="secondary-button full-button" onClick={() => setSection("Sites & Plants")}>Manage plants <Icon name="arrow" /></button></section></div>
         </div>}
 
-        {section === "Sites & Plants" && <div className="page-content"><div className="section-heading"><div><h2>Sites & plants</h2><p>Connected plants are loaded from the backend; local-only plants remain offline drafts.</p></div><button className="primary-button" onClick={() => setShowPlantForm((v) => !v)}><Icon name="plus" /> Add plant</button></div><section className="content-card site-details-card"><div className="card-heading"><div><span className="card-kicker">ACTIVE SITE</span><h3>{current.siteName}</h3><p>{current.siteLocation || "No location provided"}</p></div><div className="site-status">Active workspace</div></div><div className="summary-divider" /><div className="summary-line"><span>Organization</span><b>{current.organizationName}</b></div><div className="summary-line"><span>Plants registered</span><b>{plantsCount}</b></div></section>
-          {showPlantForm && <form className="content-card plant-form" onSubmit={addPlant}><div className="card-heading"><div><h3>Add a plant</h3><p>Enter only the details you know. No sample data is added.</p></div><button type="button" className="close-button" onClick={() => setShowPlantForm(false)} aria-label="Close">×</button></div><div className="form-grid"><label>Plant name <span>*</span><input value={plantName} onChange={(e) => setPlantName(e.target.value)} placeholder="e.g. Plant name" required /></label><label>Plant location<input value={plantLocation} onChange={(e) => setPlantLocation(e.target.value)} placeholder="Optional location" /></label><label>Capacity (MW)<input type="number" min="0" step="any" value={plantCapacity} onChange={(e) => setPlantCapacity(e.target.value)} placeholder="Optional capacity" /></label></div>
+        {section === "Sites & Plants" && <div className="page-content"><div className="section-heading"><div><h2>Sites & plants</h2><p>Connected plants are loaded from the backend; local-only plants remain offline drafts.</p></div>{isAdminUser && <button className="primary-button" onClick={() => setShowPlantForm((v) => !v)}><Icon name="plus" /> Add plant</button>}</div><section className="content-card site-details-card"><div className="card-heading"><div><span className="card-kicker">ACTIVE SITE</span><h3>{current.siteName}</h3><p>{current.siteLocation || "No location provided"}</p></div><div className="site-status">Active workspace</div></div><div className="summary-divider" /><div className="summary-line"><span>Organization</span><b>{current.organizationName}</b></div><div className="summary-line"><span>Plants registered</span><b>{plantsCount}</b></div></section>
+          {isAdminUser && showPlantForm && <form className="content-card plant-form" onSubmit={addPlant}><div className="card-heading"><div><h3>Add a plant</h3><p>Enter only the details you know. No sample data is added.</p></div><button type="button" className="close-button" onClick={() => setShowPlantForm(false)} aria-label="Close">×</button></div><div className="form-grid"><label>Plant name <span>*</span><input value={plantName} onChange={(e) => setPlantName(e.target.value)} placeholder="e.g. Plant name" required /></label><label>Plant location<input value={plantLocation} onChange={(e) => setPlantLocation(e.target.value)} placeholder="Optional location" /></label><label>Capacity (MW)<input type="number" min="0" step="any" value={plantCapacity} onChange={(e) => setPlantCapacity(e.target.value)} placeholder="Optional capacity" /></label></div>
             <div className="plant-equipment-setup">
               <h4>Equipment inventory</h4>
               <p>Add the equipment this plant contains. Names are generated automatically and can be customized later.</p>
@@ -2207,7 +2278,7 @@ export default function App() {
             </div>
             <div className="form-actions"><button type="button" className="secondary-button" onClick={() => setSpecPlant(null)}>Cancel</button><button className="primary-button" type="submit" disabled={specSaving}>{specSaving ? "Saving…" : "Save specifications"}</button></div>
           </form>}
-          {plantsCount === 0 ? <div className="empty-state"><div className="empty-icon"><Icon name="plant" /></div><h3>No plants assigned yet</h3><p>No plants are assigned to your account yet. Contact your site administrator or sign in again.</p>{isAdminUser && <button className="primary-button" onClick={() => setShowPlantForm(true)}><Icon name="plus" /> Add first plant</button>}</div> : <div className="plant-list">{visiblePlants.map((plant) => <div className="plant-record" key={plant.id}><article className="plant-row"><div className="plant-symbol"><Icon name="plant" /></div><div className="plant-details"><b>{plant.name}</b><small>{plant.location || "Location not provided"}</small><small>{(plant.equipment ?? []).length} registered equipment item(s)</small></div><div className="plant-capacity"><small>CAPACITY</small><b>{plant.capacityMw ? `${plant.capacityMw} MW` : "—"}</b></div>{plant.source === "server" || plant.serverPlantId ? <><span className="site-status">Backend managed</span><button type="button" className="secondary-button" onClick={() => void editPlantSpecifications(plant)}>Plant specifications</button><button type="button" className="secondary-button" onClick={() => setConfigurePlantId((currentId) => currentId === plant.id ? "" : plant.id)}>{configurePlantId === plant.id ? "Done" : "Configure equipment"}</button></> : <><button type="button" className="secondary-button" onClick={() => void editPlantSpecifications(plant)}>Plant specifications</button><button type="button" className="secondary-button" onClick={() => setConfigurePlantId((currentId) => currentId === plant.id ? "" : plant.id)}>{configurePlantId === plant.id ? "Done" : "Configure equipment"}</button><button className="delete-button" onClick={() => deletePlant(plant.id)} aria-label={`Delete ${plant.name}`} title="Delete plant">×</button></>}</article>
+          {plantsCount === 0 ? <div className="empty-state"><div className="empty-icon"><Icon name="plant" /></div><h3>No plants assigned yet</h3><p>No plants are assigned to your account yet. Contact your site administrator or sign in again.</p>{isAdminUser && <button className="primary-button" onClick={() => setShowPlantForm(true)}><Icon name="plus" /> Add first plant</button>}</div> : <div className="plant-list">{visiblePlants.map((plant) => <div className="plant-record" key={plant.id}><article className="plant-row"><div className="plant-symbol"><Icon name="plant" /></div><div className="plant-details"><b>{plant.name}</b><small>{plant.location || "Location not provided"}</small><small>{(plant.equipment ?? []).length} registered equipment item(s)</small></div><div className="plant-capacity"><small>CAPACITY</small><b>{plant.capacityMw ? `${plant.capacityMw} MW` : "—"}</b></div>{plant.source === "server" || plant.serverPlantId ? <><span className="site-status">Backend managed</span><button type="button" className="secondary-button" onClick={() => void editPlantSpecifications(plant)}>Plant specifications</button><button type="button" className="secondary-button" onClick={() => setConfigurePlantId((currentId) => currentId === plant.id ? "" : plant.id)}>{configurePlantId === plant.id ? "Done" : "Configure equipment"}</button></> : <><button type="button" className="secondary-button" onClick={() => void editPlantSpecifications(plant)}>Plant specifications</button><button type="button" className="secondary-button" onClick={() => setConfigurePlantId((currentId) => currentId === plant.id ? "" : plant.id)}>{configurePlantId === plant.id ? "Done" : "Configure equipment"}</button>{isAdminUser && <button className="delete-button" onClick={() => deletePlant(plant.id)} aria-label={`Delete ${plant.name}`} title="Delete plant">×</button>}</>}</article>
             {configurePlantId === plant.id && <div className="plant-inventory-editor"><h4>Equipment inventory · {plant.name}</h4><div className="inventory-category-groups">{Object.entries((plant.equipment ?? []).reduce<Record<string, PlantEquipment[]>>((groups, item) => { const category = item.category || "Other / Custom"; (groups[category] ??= []).push(item); return groups; }, {})).length > 0 ? Object.entries((plant.equipment ?? []).reduce<Record<string, PlantEquipment[]>>((groups, item) => { const category = item.category || "Other / Custom"; (groups[category] ??= []).push(item); return groups; }, {})).map(([category, items]) => <details className="inventory-category-group" key={category}><summary className="inventory-category-summary-row"><span className="inventory-category-check" aria-label="Registered">✓</span><span className="inventory-category-name">{category}</span><b className="inventory-category-count">{items.length}</b><span className="inventory-category-chevron" aria-hidden="true">⌄</span></summary><div className="inventory-category-items">{items.map((item) => <div className="inventory-item-admin-row" key={item.id}><span>{item.name}</span><button type="button" className="text-button" onClick={() => renamePlantEquipment(plant.id, item.id, item.name)}>Rename</button><button type="button" className="delete-button" onClick={() => removePlantEquipment(plant.id, item.id, item.name)} aria-label={`Remove ${item.name}`}>×</button></div>)}</div></details>) : <p>No equipment registered yet.</p>}</div><div className="form-grid"><label>Category<select value={existingEquipmentCategory} onChange={(e) => setExistingEquipmentCategory(e.target.value)}><option value="">Select category</option>{equipmentCategories.map((category) => <option key={category} value={category}>{category}</option>)}</select></label><label>Quantity to add<input type="number" min="1" max="500" value={existingEquipmentQuantity} onChange={(e) => setExistingEquipmentQuantity(e.target.value)} /></label></div><button type="button" className="primary-button" onClick={() => addEquipmentToExistingPlant(plant.id)}>Add registered equipment</button></div>}
           </div>)}</div>}
         </div>}

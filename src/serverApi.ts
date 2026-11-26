@@ -159,8 +159,7 @@ export type PlantSpecs = {
   mms_type?: string | null; mms_count?: number | null; transformer_type?: string | null; transformer_count?: number | null;
   clamps_connectors_count?: number | null; lt_panel_type?: string | null; lt_panel_count?: number | null;
   ht_panel_type?: string | null; ht_panel_count?: number | null; acdb_count?: number | null;
-  ups_db_battery_count?: number | null; lightning_protection_count?: number | null;
-  dc_earthing?: string | null; ac_earthing?: string | null;
+  ups_type?: string | null; ups_db_battery_count?: number | null;
 };
 
 async function authenticatedJson(baseUrl: string, token: string, path: string, method: string, payload?: unknown): Promise<any> {
